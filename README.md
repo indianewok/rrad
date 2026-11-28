@@ -9,6 +9,10 @@ compiled during installation; no separate `rad` executable is required.
 The package also provides streaming FASTQ readers and compact read tables for
 identifiers, sequences, and Phred qualities. It is intended for Linux and macOS.
 
+**Important: this package is still in development as I work to port over all 
+of the cool features from RAD into its R version; if any issues come up, please let me
+know ASAP!**
+
 ## Installation
 
 Install the published GitHub release:
