@@ -13,6 +13,16 @@ identifiers, sequences, and Phred qualities. It is intended for Linux and macOS.
 of the cool features from RAD into its R version; if any issues come up, please let me
 know ASAP!**
 
+## Docs map
+
+| Need | Where to start |
+| --- | --- |
+| Install rrad and check the native build | [Installation](#installation) |
+| Run the C++ RAD test dataset end to end in R | [scTagger test-data vignette](vignettes/rrad-sctagger.Rmd) |
+| Try the workflow offline with a small example | [Offline workflow vignette](vignettes/rrad-workflow.Rmd) |
+| Check function arguments, input formats, and outputs | `?rad_scan_wl`, `?rad_demux`, `?rad_reformat` |
+| Understand RAD layouts and whitelist roles | [RAD layouts and whitelists](https://github.com/indianewok/rad/blob/main/docs/layouts-and-whitelists.md) |
+
 ## Installation
 
 Install the published GitHub release:
@@ -22,16 +32,16 @@ install.packages("remotes")
 remotes::install_github("indianewok/rrad@v1.2.2")
 ```
 
-For the current development version:
+For the current development version with both vignettes:
 
 ```r
 install.packages(c("remotes", "knitr", "rmarkdown"))
 remotes::install_github("indianewok/rrad", build_vignettes = TRUE)
 ```
 
-Building the vignette also requires Pandoc (available with RStudio or as a
+Building the vignettes also requires Pandoc (available with RStudio or as a
 standalone installation). Omit `build_vignettes = TRUE` to install without
-building the guide.
+building the guides.
 
 Source installation requires R >= 4.0.0, a 64-bit GCC or Clang C++17 compiler
 with unsigned 128-bit integer support, GNU make, zlib development headers,
@@ -112,9 +122,13 @@ and `rad_demux(auto_whitelist = TRUE)` performs discovery before demultiplexing.
 The scan's selected whitelist is available in `scan$artifacts$whitelist` for
 use with `rad_demux(custom_whitelist = ...)`.
 
-The [workflow vignette](vignettes/rrad-workflow.Rmd) runs a complete synthetic
-example, including whitelist scanning, demultiplexing, pRESTO FASTA export, and
-bounded-memory streaming. After installing with vignettes, open it with
+Start with the same 98,873 simulated long reads as the C++ RAD walkthrough.
+The [scTagger vignette](vignettes/rrad-sctagger.Rmd) downloads the test data,
+compares scan-based, catalog-only, and known-cell demultiplexing runs, then
+exports per-cell FASTQ and pRESTO FASTA. After installing with vignettes, open
+it with `vignette("rrad-sctagger", package = "rrad")`.
+
+For a quick walkthrough without downloads, use
 `vignette("rrad-workflow", package = "rrad")`.
 
 ## Development features in 1.3.0
@@ -166,7 +180,8 @@ Keep each run's returned `core`, `config`, and `artifacts` fields with your
 analysis record. `rad_core_info()` reports the upstream RAD commit, patched
 source digest, and resource digest. These distinguish the embedded code from
 an independently installed RAD executable. Package installation, loading, and
-the included examples, vignette, and tests do not download runtime resources.
+routine package checks do not download runtime resources. Running the full
+scTagger walkthrough requires the test FASTQ and the 10x 3' v3 catalog.
 
 ## Use RRAD with an AI agent
 
