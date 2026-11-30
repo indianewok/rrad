@@ -1,5 +1,7 @@
 # rrad 1.3.0
 
+* Add an end-to-end vignette for RAD's published scTagger test data, from
+  barcode calling and demultiplexing to accuracy checks and read export.
 * Include a portable RRAD agent skill with native R workflow guidance.
 * Simplify mocked tests and routine CI, retain behavioral regressions and
   optional full release checks, and remove test-only runtime failure switches.

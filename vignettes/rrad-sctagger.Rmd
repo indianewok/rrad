@@ -1,0 +1,287 @@
+---
+title: "Process RAD's scTagger test data in R"
+output: rmarkdown::html_vignette
+params:
+  run_workflow: false
+vignette: >
+  %\VignetteIndexEntry{Process RAD's scTagger test data in R}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include=FALSE, purl=FALSE}
+knitr::opts_chunk$set(eval = isTRUE(params$run_workflow), collapse = TRUE,
+                     comment = "#>")
+```
+
+This guide follows the [C++ RAD test workflow](https://github.com/indianewok/rad/tree/main/test_data)
+using the same simulated FASTQ of 98,873 long reads from 50 cells. You will
+discover the cells, demultiplex and extract cDNA, compare the corrected
+barcodes with the known cell identities, and export the reads for downstream
+analysis. The FASTQ comes from the [scTagger study by Ebrahimi et al. (2022)](https://doi.org/10.1016/j.isci.2022.104530)
+and is available from the [RAD test-data-v1 release](https://github.com/indianewok/rad/releases/tag/test-data-v1).
+
+Run the chunks in order from a writable working directory with rrad 1.3.0
+installed. The first run downloads about 118 MiB in total for the FASTQ and
+the 10x catalog. Allow about 500 MiB for both inputs and all outputs.
+Use one thread to run the same commands on Linux and macOS. The package builds
+this vignette without running the full dataset. To render and run it yourself,
+pass `params = list(run_workflow = TRUE)` and `knit_root_dir = getwd()` to
+`rmarkdown::render()` on the vignette source. For a small example that runs
+without downloads, see `vignette("rrad-workflow", package = "rrad")`.
+
+## Get the data and inspect the read layout
+
+```{r inputs, purl=FALSE}
+library(rrad)
+
+fastq <- file.path(getwd(), "shuffled_S_lr_synth.fq.gz")
+if (!file.exists(fastq)) {
+  utils::download.file(
+    paste0("https://github.com/indianewok/rad/releases/download/",
+           "test-data-v1/shuffled_S_lr_synth.fq.gz"),
+    destfile = fastq, mode = "wb"
+  )
+}
+expected_sha256 <- "859cdf4bc84a3ae12e4d60efd9e21ad3e3857fb090dcfc809585a6c82832c289"
+if (digest::digest(fastq, algo = "sha256", file = TRUE) != expected_sha256) {
+  stop("FASTQ checksum differs from the RAD release. Check the local file.")
+}
+
+rad_download_whitelists("10x_3v3")
+work <- tempfile("rrad-sctagger-", tmpdir = getwd())
+dir.create(work)
+
+layout <- system.file("rad", "resources", "read_layout",
+                      "sctagger_sim_read_layout.csv", package = "rrad",
+                      mustWork = TRUE)
+utils::read.csv(layout, skip = 1L)
+```
+
+The built-in `sctagger` layout describes the primer, 16-base cell barcode,
+10-base UMI, poly(A) region and cDNA. `rad_demux()` loads the layout by key
+and calibrates the adapter thresholds from the reads. `rad_download_whitelists()`
+verifies the catalog and caches it. After both inputs are available locally,
+you can use `options(rrad.offline = TRUE)` for subsequent runs.
+
+## Discover the cells and extract cDNA
+
+`rad_scan_wl()` is the R equivalent of `rad scan-wl`. It searches for the
+primer and counts the adjacent barcodes that match the 10x 3' v3 catalog.
+Pass the selected text whitelist to `rad_demux()` as `custom_whitelist`. The
+CSV contains the scan counts and calls.
+
+```{r scan, purl=FALSE}
+primer <- "CTACACGACGCTCTTCCGATCT"
+scan <- rad_scan_wl(
+  input = fastq,
+  output_prefix = file.path(work, "scan"),
+  adapter_seq = primer,
+  barcode_length = 16L,
+  whitelist = "10x_3v3",
+  max_error = 0.3,
+  threads = 1L
+)
+called_barcodes <- readLines(scan$artifacts$whitelist)
+length(called_barcodes)
+scan_counts <- utils::read.csv(scan$artifacts$csv)
+head(scan_counts[order(-scan_counts$count), c("barcode", "count", "final_barcode")])
+```
+
+```{r demux-scanned, purl=FALSE}
+scanned <- rad_demux(
+  layout = "sctagger", fastq = fastq, out_dir = file.path(work, "scanned"),
+  kit = "10x_3v3", custom_whitelist = scan$artifacts$whitelist, threads = 1L
+)
+scanned$artifacts$fastq
+scanned$stats[c("total_reads", "reads_demultiplexed", "records_serialized")]
+```
+
+The output FASTQ contains the extracted cDNA and `CB:Z:` (corrected cell
+barcode) and `UB:Z:` (UMI) tags. In the two-whitelist run, `kit` supplies the
+global catalog and `custom_whitelist` identifies the cells present in the
+sample. An exact global barcode outside the sample whitelist is filtered
+instead of being corrected into a different cell.
+
+## Run the one-step and catalog-only alternatives
+
+`auto_whitelist = TRUE` corresponds to `rad demux -A`. It uses the layout's
+primer, barcode length and catalog, then passes the selected cells to demux.
+Choose either this route or the explicit two-step route for your own reads.
+Here both runs illustrate the same analysis and use separate output directories.
+
+```{r alternatives, purl=FALSE}
+automatic <- rad_demux(
+  layout = "sctagger", fastq = fastq, out_dir = file.path(work, "automatic"),
+  auto_whitelist = TRUE, scan_max_error = 0.3, threads = 1L
+)
+setequal(called_barcodes, readLines(automatic$scan$artifacts$whitelist))
+
+catalog_only <- rad_demux(
+  layout = "sctagger", fastq = fastq, out_dir = file.path(work, "catalog-only"),
+  threads = 1L
+)
+```
+
+`catalog_only` uses the full catalog referenced by the `sctagger` layout.
+It is the baseline for comparison with the two runs that restrict correction
+to detected cells.
+
+## Compare against the simulator's known cells
+
+The test FASTQ has read IDs of the form `CELLBARCODE-counter`. Read IDs and
+header comments in chunks so checking the results does not require holding
+all sequences and qualities in memory. Only simulated data supply cell
+identities in the input read IDs.
+
+```{r truth, purl=FALSE}
+read_headers <- function(path) {
+  stream <- rad_stream(path)
+  on.exit(rad_stream_close(stream))
+  headers <- list()
+  repeat {
+    reads <- rad_stream_next(stream, n = 10000L)
+    if (is.null(reads)) break
+    headers[[length(headers) + 1L]] <- data.frame(
+      id = as.character(reads$seq_id),
+      tags = as.character(reads$seq_comment)
+    )
+  }
+  if (!length(headers)) {
+    return(data.frame(id = character(), tags = character()))
+  }
+  do.call(rbind, headers)
+}
+
+input_headers <- read_headers(fastq)
+stopifnot(all(grepl("^[ACGT]{16}-[0-9]+$", input_headers$id)))
+true_barcodes <- sort(unique(sub("-.*$", "", input_headers$id)))
+c(selected = length(called_barcodes),
+  known_cells_found = length(intersect(called_barcodes, true_barcodes)),
+  extra_calls = length(setdiff(called_barcodes, true_barcodes)))
+
+truth_csv <- file.path(work, "true-50.csv")
+utils::write.csv(data.frame(barcode = true_barcodes), truth_csv,
+                 row.names = FALSE, quote = FALSE)
+known <- rad_demux(
+  layout = "sctagger", fastq = fastq, out_dir = file.path(work, "known-cells"),
+  kit = "10x_3v3", custom_whitelist = truth_csv, threads = 1L
+)
+```
+
+### Try exact primer matching on this dataset
+
+With `max_error = 0.3`, the standalone C++ RAD run selected 53 barcodes and
+RRAD selected 318. Both found all 50 known cells. The C++ scan starts the
+forward barcode one primer length after the alignment start. RRAD uses the
+aligned endpoint, which accounts for insertions and deletions in the primer.
+In a controlled comparison at RAD commit `6167540`, changing only the forward
+barcode start to use that endpoint reproduced RRAD's per-barcode counts and
+all 318 calls. The endpoint change raised the number of exact catalog
+matches from 9,421 to 13,878. The statistical caller used the new count
+distribution and admitted more low-count candidates.
+
+With exact primer matching, both builds selected the same 50 barcodes from
+2,434 catalog matches. On this dataset that is enough support to recover
+every cell, so use this whitelist for export. Exact matching discards reads
+with an error in the primer during the scan. The demultiplexing step still
+uses its usual adapter alignment and correction settings.
+
+```{r exact-scan, purl=FALSE}
+exact_scan <- rad_scan_wl(
+  input = fastq, output_prefix = file.path(work, "scan-exact"),
+  adapter_seq = primer, barcode_length = 16L, whitelist = "10x_3v3",
+  max_error = 0, threads = 1L
+)
+exact_barcodes <- readLines(exact_scan$artifacts$whitelist)
+setequal(exact_barcodes, true_barcodes)
+
+exact <- rad_demux(
+  layout = "sctagger", fastq = fastq, out_dir = file.path(work, "exact-primer"),
+  kit = "10x_3v3", custom_whitelist = exact_scan$artifacts$whitelist,
+  threads = 1L
+)
+```
+
+Calculate barcode accuracy from the output FASTQ. Compare each `CB:Z:` tag
+with the first 16 bases of that record's read ID. The denominator is the
+number of serialized FASTQ records, including any records that lack a `CB:Z:`
+tag. The native demux count is the number of input reads that yielded
+output. A read can yield more than one FASTQ record.
+
+```{r compare, purl=FALSE}
+summarize_run <- function(run) {
+  headers <- read_headers(run$artifacts$fastq)
+  pattern <- "(?:^|[[:space:]])CB:Z:([ACGT]{16})(?:[[:space:]]|$)"
+  has_cb <- grepl(pattern, headers$tags, perl = TRUE)
+  corrected <- sub(paste0("^.*?", pattern, ".*$"), "\\1",
+                   headers$tags[has_cb], perl = TRUE)
+  expected <- substr(headers$id[has_cb], 1L, 16L)
+  data.frame(
+    input_reads = run$stats$total_reads,
+    demultiplexed = run$stats$reads_demultiplexed,
+    fastq_records = nrow(headers),
+    unique_cb = length(unique(corrected)),
+    exact_cb_pct = if (nrow(headers)) {
+      round(100 * sum(corrected == expected) / nrow(headers), 2L)
+    } else {
+      NA_real_
+    }
+  )
+}
+
+runs <- list(scanned = scanned, automatic = automatic,
+             catalog_only = catalog_only, exact_primer = exact,
+             known_cells = known)
+comparison <- do.call(rbind, lapply(runs, summarize_run))
+comparison
+utils::write.csv(comparison, file.path(work, "comparison.csv"))
+```
+
+These results were measured with rrad 1.3.0 and embedded RAD commit
+`6167540` on the release FASTQ.
+
+| Correction run | Demultiplexed reads | FASTQ records | Distinct corrected barcodes | Exact barcode agreement |
+| --- | ---: | ---: | ---: | ---: |
+| Scan-derived whitelist | 44,834 | 44,836 | 318 | 87.10% |
+| Automatic whitelist | 44,834 | 44,836 | 318 | 87.10% |
+| Full catalog only | 39,258 | 39,260 | 4,182 | 73.86% |
+| Exact primer whitelist | 53,089 | 53,092 | 50 | 99.92% |
+| Known 50-cell whitelist | 53,089 | 53,092 | 50 | 99.92% |
+
+The two scans that allowed primer errors selected all 50 known cells and 268
+additional barcodes. The exact primer scan found the same whitelist as the
+simulator's read IDs and gave the same demultiplexing result.
+
+## Export the recovered reads
+
+Use the exact-primer result for export. `rad_reformat(split_bc = TRUE)` creates
+one gzip FASTQ per corrected cell barcode and retains the `CB:Z:` and `UB:Z:`
+tags. Use pRESTO FASTA to put the barcode and UMI into IgBLAST input headers.
+For the positional header format shown in the C++ guide, use
+`rad_reformat(exact, reformat_header = TRUE, output_fastq = ...)` with a
+new `.fq.gz` path.
+
+```{r export, purl=FALSE}
+per_cell <- rad_reformat(
+  exact, split_bc = TRUE, out_dir = file.path(work, "by-cell")
+)
+per_cell$stats[c("split_barcodes", "records_written")]
+
+fasta <- rad_reformat(
+  exact, to_fasta = TRUE, header_format = "presto",
+  output_fastq = file.path(work, "igblast-input.fasta")
+)
+fasta$artifacts$fasta
+readLines(fasta$artifacts$fasta, n = 1L)
+
+saveRDS(list(scan = scan, exact_scan = exact_scan, runs = runs,
+             per_cell = per_cell, fasta = fasta),
+        file.path(work, "run-metadata.rds"))
+work
+```
+
+Keep `comparison.csv` with `run-metadata.rds`. The latter includes the
+effective options, embedded RAD provenance, logs, and paths to the generated
+files. Inspect `exact$artifacts` for the tagged FASTQ, barcode reports, and
+run log. No separate RAD executable is required for any step.
