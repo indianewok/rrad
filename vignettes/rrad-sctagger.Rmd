@@ -23,7 +23,7 @@ and is available from the [RAD test-data-v1 release](https://github.com/indianew
 
 Run the chunks in order from a writable working directory with rrad 1.3.0
 installed. The first run downloads about 118 MiB in total for the FASTQ and
-the 10x catalog. Allow about 450 MiB for both inputs and all outputs.
+the 10x catalog. Allow about 500 MiB for both inputs and all outputs.
 Use one thread to run the same commands on Linux and macOS. The package builds
 this vignette without running the full dataset. To render and run it yourself,
 pass `params = list(run_workflow = TRUE)` and `knit_root_dir = getwd()` to
@@ -72,12 +72,14 @@ Pass the selected text whitelist to `rad_demux()` as `custom_whitelist`. The
 CSV contains the scan counts and calls.
 
 ```{r scan, purl=FALSE}
+primer <- "CTACACGACGCTCTTCCGATCT"
 scan <- rad_scan_wl(
   input = fastq,
   output_prefix = file.path(work, "scan"),
-  adapter_seq = "CTACACGACGCTCTTCCGATCT",
+  adapter_seq = primer,
   barcode_length = 16L,
   whitelist = "10x_3v3",
+  max_error = 0.3,
   threads = 1L
 )
 called_barcodes <- readLines(scan$artifacts$whitelist)
@@ -111,7 +113,7 @@ Here both runs illustrate the same analysis and use separate output directories.
 ```{r alternatives, purl=FALSE}
 automatic <- rad_demux(
   layout = "sctagger", fastq = fastq, out_dir = file.path(work, "automatic"),
-  auto_whitelist = TRUE, threads = 1L
+  auto_whitelist = TRUE, scan_max_error = 0.3, threads = 1L
 )
 setequal(called_barcodes, readLines(automatic$scan$artifacts$whitelist))
 
@@ -167,6 +169,40 @@ known <- rad_demux(
 )
 ```
 
+### Try exact primer matching on this dataset
+
+With `max_error = 0.3`, the standalone C++ RAD run selected 53 barcodes and
+RRAD selected 318. Both found all 50 known cells. The C++ scan starts the
+forward barcode one primer length after the alignment start. RRAD uses the
+aligned endpoint, which accounts for insertions and deletions in the primer.
+In a controlled comparison at RAD commit `6167540`, changing only the forward
+barcode start to use that endpoint reproduced RRAD's per-barcode counts and
+all 318 calls. The endpoint change raised the number of exact catalog
+matches from 9,421 to 13,878. The statistical caller used the new count
+distribution and admitted more low-count candidates.
+
+With exact primer matching, both builds selected the same 50 barcodes from
+2,434 catalog matches. On this dataset that is enough support to recover
+every cell, so use this whitelist for export. Exact matching discards reads
+with an error in the primer during the scan. The demultiplexing step still
+uses its usual adapter alignment and correction settings.
+
+```{r exact-scan, purl=FALSE}
+exact_scan <- rad_scan_wl(
+  input = fastq, output_prefix = file.path(work, "scan-exact"),
+  adapter_seq = primer, barcode_length = 16L, whitelist = "10x_3v3",
+  max_error = 0, threads = 1L
+)
+exact_barcodes <- readLines(exact_scan$artifacts$whitelist)
+setequal(exact_barcodes, true_barcodes)
+
+exact <- rad_demux(
+  layout = "sctagger", fastq = fastq, out_dir = file.path(work, "exact-primer"),
+  kit = "10x_3v3", custom_whitelist = exact_scan$artifacts$whitelist,
+  threads = 1L
+)
+```
+
 Calculate barcode accuracy from the output FASTQ. Compare each `CB:Z:` tag
 with the first 16 bases of that record's read ID. The denominator is the
 number of serialized FASTQ records, including any records that lack a `CB:Z:`
@@ -195,7 +231,8 @@ summarize_run <- function(run) {
 }
 
 runs <- list(scanned = scanned, automatic = automatic,
-             catalog_only = catalog_only, known_cells = known)
+             catalog_only = catalog_only, exact_primer = exact,
+             known_cells = known)
 comparison <- do.call(rbind, lapply(runs, summarize_run))
 comparison
 utils::write.csv(comparison, file.path(work, "comparison.csv"))
@@ -209,44 +246,42 @@ These results were measured with rrad 1.3.0 and embedded RAD commit
 | Scan-derived whitelist | 44,834 | 44,836 | 318 | 87.10% |
 | Automatic whitelist | 44,834 | 44,836 | 318 | 87.10% |
 | Full catalog only | 39,258 | 39,260 | 4,182 | 73.86% |
+| Exact primer whitelist | 53,089 | 53,092 | 50 | 99.92% |
 | Known 50-cell whitelist | 53,089 | 53,092 | 50 | 99.92% |
 
-The scan selected all 50 known cells and 268 additional barcodes. The
-50-cell whitelist comes from the simulator's read IDs, so the last row is a
-ground-truth comparison. A run of C++ RAD at `d611678` selected 53 barcodes,
-including all 50 known cells. RRAD places the barcode window at the end of
-the aligned adapter on forward reads and at the start on reverse reads.
-Insertions and deletions in the adapter alignment can change which barcodes
-match the catalog and affect the statistical cutoff.
+The two scans that allowed primer errors selected all 50 known cells and 268
+additional barcodes. The exact primer scan found the same whitelist as the
+simulator's read IDs and gave the same demultiplexing result.
 
 ## Export the recovered reads
 
-Use the scan-based result for export. `rad_reformat(split_bc = TRUE)` creates
+Use the exact-primer result for export. `rad_reformat(split_bc = TRUE)` creates
 one gzip FASTQ per corrected cell barcode and retains the `CB:Z:` and `UB:Z:`
 tags. Use pRESTO FASTA to put the barcode and UMI into IgBLAST input headers.
 For the positional header format shown in the C++ guide, use
-`rad_reformat(scanned, reformat_header = TRUE, output_fastq = ...)` with a
+`rad_reformat(exact, reformat_header = TRUE, output_fastq = ...)` with a
 new `.fq.gz` path.
 
 ```{r export, purl=FALSE}
 per_cell <- rad_reformat(
-  scanned, split_bc = TRUE, out_dir = file.path(work, "by-cell")
+  exact, split_bc = TRUE, out_dir = file.path(work, "by-cell")
 )
 per_cell$stats[c("split_barcodes", "records_written")]
 
 fasta <- rad_reformat(
-  scanned, to_fasta = TRUE, header_format = "presto",
+  exact, to_fasta = TRUE, header_format = "presto",
   output_fastq = file.path(work, "igblast-input.fasta")
 )
 fasta$artifacts$fasta
 readLines(fasta$artifacts$fasta, n = 1L)
 
-saveRDS(list(scan = scan, runs = runs, per_cell = per_cell, fasta = fasta),
+saveRDS(list(scan = scan, exact_scan = exact_scan, runs = runs,
+             per_cell = per_cell, fasta = fasta),
         file.path(work, "run-metadata.rds"))
 work
 ```
 
 Keep `comparison.csv` with `run-metadata.rds`. The latter includes the
 effective options, embedded RAD provenance, logs, and paths to the generated
-files. Inspect `scanned$artifacts` for the tagged FASTQ, barcode reports, and
+files. Inspect `exact$artifacts` for the tagged FASTQ, barcode reports, and
 run log. No separate RAD executable is required for any step.
